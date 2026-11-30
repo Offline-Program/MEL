@@ -42,13 +42,15 @@ const BIND_ADDR: &str = "127.0.0.1:3001";
 const MODEL_DIR: &str = "/opt/models";
 
 /// Directory holding the offline PLC product catalog inside the final image:
-/// the shipped zola static `product-life-cycles/api/v1` tree (with
-/// `products/index.json` and `web-products.json`). Backs the product MCP tools.
+/// `/opt/okp/product-data`, holding uncompressed `products/index.json` and
+/// `web-products.json` staged by `mimir load` outside the webroot (whose
+/// `.json` files are gzip-compressed by `mimir load --gzip`) and COPY'd in by
+/// the image builds. Backs the product MCP tools.
 ///
-/// NOTE: like [`MODEL_DIR`], this path is set by the (external) image build and
-/// must be confirmed against the Containerfile that lays down the zola static
-/// content. The catalog loader fails fast at startup if the files are absent.
-const PRODUCT_DATA_DIR: &str = "/var/www/html/product-life-cycles/api/v1";
+/// NOTE: like [`MODEL_DIR`], this path is set by the (external) image build
+/// and must be confirmed against the Containerfile that stages the catalog.
+/// The catalog loader fails fast at startup if the files are absent.
+const PRODUCT_DATA_DIR: &str = "/opt/okp/product-data";
 
 /// Maximum number of Solr readiness poll attempts before giving up.
 const SOLR_WAIT_ATTEMPTS: u32 = 60;
