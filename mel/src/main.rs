@@ -52,7 +52,12 @@ const SOLR_PROTECTED_PATH: &str = "/opt/solr/server/solr/portal-protected";
 /// `portal` collection and the subscription-only `portal-protected` collection, so that search
 /// federates across public and protected content transparently.  Exported to the environment for
 /// `run-solr`, which forwards it as the `mimir.search.shards` JVM system property.
-const MIMIR_SEARCH_SHARDS: &str = "localhost:8983/solr/portal,localhost:8983/solr/portal-protected";
+///
+/// The host must be spelled `127.0.0.1`, not `localhost`: `run-solr` sets Solr's shard allow-list
+/// (`solr.security.allow.urls`) to `127.0.0.1:8983`, and Solr matches each shard URL's host:port
+/// against it literally, so `localhost` would be rejected with HTTP 403.  It also matches
+/// [`SOLR_ADDR`] and avoids `localhost` resolving to `::1` while Solr listens only on IPv4.
+const MIMIR_SEARCH_SHARDS: &str = "127.0.0.1:8983/solr/portal,127.0.0.1:8983/solr/portal-protected";
 /// The path inside the final image to the tokens tsv file.  This file is created by MOE and copied
 /// into the image in Containerfile.main.
 const TOKENS_TSV_PATH: &str = "/opt/tokens";
