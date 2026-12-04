@@ -984,16 +984,16 @@ impl MimcpServer {
     }
 }
 
-/// Build the server info payload, including this endpoint's tool instructions.
-fn server_info(tool_set: &ToolSet) -> ServerInfo {
-    ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+/// Builds the [`ServerConfig`] advertised by `list_tools`-capable servers.
+fn server_info(tool_set: &ToolSet) -> ServerConfig {
+    ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         .with_server_info(Implementation::new("mimcp", env!("CARGO_PKG_VERSION")))
         .with_instructions(tool_set.instructions())
 }
 
 #[tool_handler]
 impl ServerHandler for MimcpServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         server_info(&self.tool_set)
     }
 
@@ -1001,7 +1001,7 @@ impl ServerHandler for MimcpServer {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
         if tracing::enabled!(tracing::Level::TRACE) {
             if let Ok(json) = serde_json::to_string_pretty(&request) {
                 tracing::trace!(direction = "in", method = "tools/call", "\n{json}");
@@ -1026,10 +1026,13 @@ impl ServerHandler for MimcpServer {
         let result = Self::tool_router().call(tcc).await;
         if tracing::enabled!(tracing::Level::TRACE) {
             match &result {
-                Ok(r) => {
+                Ok(CallToolResponse::Complete(r)) => {
                     if let Ok(json) = serde_json::to_string_pretty(r) {
                         tracing::trace!(direction = "out", method = "tools/call", "\n{json}");
                     }
+                }
+                Ok(other) => {
+                    tracing::trace!(direction = "out", method = "tools/call", "{other:?}");
                 }
                 Err(e) => {
                     if let Ok(json) = serde_json::to_string_pretty(e) {
@@ -1054,11 +1057,7 @@ impl ServerHandler for MimcpServer {
             })
             .collect();
 
-        let result = ListToolsResult {
-            tools,
-            meta: None,
-            next_cursor: None,
-        };
+        let result = ListToolsResult::with_all_items(tools);
         if tracing::enabled!(tracing::Level::TRACE) {
             if let Ok(json) = serde_json::to_string_pretty(&result) {
                 tracing::trace!(direction = "out", method = "tools/list", "\n{json}");

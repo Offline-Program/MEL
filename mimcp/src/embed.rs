@@ -93,7 +93,7 @@ impl Embedder {
         ))?;
 
         let output = &outputs[0];
-        let view = output.try_as_plain()?;
+        let view = output.try_as_plain_ram()?;
         let embeddings = view.as_slice::<f32>()?;
 
         let shape = output.shape();
