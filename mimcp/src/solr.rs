@@ -9,10 +9,18 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::portal::{PortalQuery, PortalResponse};
 use crate::tools::Tool;
 
-/// Solr collection name used by RHOKP.
-const COLLECTION: &str = "portal-rag";
+/// Solr collection containing semantic embeddings.
+const PORTAL_RAG_COLLECTION: &str = "portal-rag";
+
+/// Lexical Solr collection backing the CVE and errata security tools.
+///
+/// Those tools are exact-ID lookups and structured `filterQuery` searches over
+/// whole documents, which is what this index holds; [`COLLECTION`] holds the
+/// embedded chunks used by the hybrid `search` tool.
+const PORTAL_COLLECTION: &str = "portal";
 
 /// Comma-separated Solr field list returned by lexical search queries.
 const FIELD_LIST: &str = "\
@@ -85,19 +93,31 @@ impl From<Tool> for SolrFilter {
             // Broad hybrid search: no extra fq, relies on the mandatory
             // `is_chunk:true` base filter of the PortalRag index.
             Tool::Search => SolrFilter::PortalRag(None),
-            // CVE search, one version per index.
-            Tool::CveSearchPortal => SolrFilter::Portal(Some(PortalFilter::DocumentKind("Cve"))),
-            Tool::CveSearchRag => {
-                SolrFilter::PortalRag(Some(PortalRagFilter::ContentType("Cve_chunk")))
-            }
-            // CVE lookup by ID, one version per index.
-            Tool::CveGetPortal => SolrFilter::Portal(Some(PortalFilter::DocumentKind("Cve"))),
-            Tool::CveGetRag => {
-                SolrFilter::PortalRag(Some(PortalRagFilter::ContentType("Cve_parent")))
-            }
-            // Documentation search.
-            Tool::DocsSearch => {
-                SolrFilter::PortalRag(Some(PortalRagFilter::ContentType("documentation_chunk")))
+            // The security tools target the lexical Portal index and build
+            // their own per-call filters via `PortalQuery`, so this mapping
+            // contributes no extra `fq` for them.
+            Tool::SearchCves
+            | Tool::GetCveById
+            | Tool::ListCveAffectedProducts
+            | Tool::SearchAdvisories
+            | Tool::GetErrataById
+            | Tool::ListAdvisoriesByCve
+            | Tool::ListAdvisoryPackages => SolrFilter::Portal(None),
+            // The product-lifecycle tools are served entirely from the in-memory
+            // PLC catalog and never touch Solr, so this conversion is never
+            // invoked for them (their `#[tool]` methods do not call
+            // `run_search`). Keep the match exhaustive but fail loudly if one is
+            // ever wired through the Solr path by mistake.
+            Tool::ListProducts
+            | Tool::SearchProducts
+            | Tool::GetProductById
+            | Tool::GetOperators
+            | Tool::ListLifecycleDefinitions
+            | Tool::ListProductTypes => {
+                unreachable!(
+                    "product tool {:?} is catalog-backed and has no Solr index",
+                    tool
+                )
             }
         }
     }
@@ -172,12 +192,14 @@ fn render_products_fq(products: &[ProductVersions<'_>]) -> String {
 pub struct SolrClient {
     /// Shared HTTP client used for all Solr requests.
     http: Client,
-    /// Solr select endpoint used for lexical queries.
+    /// URL of the `portal-rag` collection's `/select` handler.
     select_url: Url,
-    /// Solr query endpoint used for hybrid (RAG) queries.
+    /// URL of the `portal-rag` collection's `/hybrid-search` handler.
     hybrid_url: Url,
-    /// Solr health-check endpoint.
+    /// URL of the `portal-rag` collection's `/admin/ping` health endpoint.
     health_url: Url,
+    /// URL of the lexical `portal` collection's `/select` handler.
+    portal_select_url: Url,
 }
 
 impl SolrClient {
@@ -186,15 +208,17 @@ impl SolrClient {
     /// Returns `Err` if any of the endpoint URLs cannot be constructed
     /// from `solr_base`.
     pub fn new(solr_base: Url) -> Result<Arc<Self>> {
-        let select_url = solr_base.join(&format!("solr/{COLLECTION}/select"))?;
-        let hybrid_url = solr_base.join(&format!("solr/{COLLECTION}/hybrid-search"))?;
-        let health_url = solr_base.join(&format!("solr/{COLLECTION}/admin/ping"))?;
+        let select_url = solr_base.join(&format!("solr/{PORTAL_RAG_COLLECTION}/select"))?;
+        let hybrid_url = solr_base.join(&format!("solr/{PORTAL_RAG_COLLECTION}/hybrid-search"))?;
+        let health_url = solr_base.join(&format!("solr/{PORTAL_RAG_COLLECTION}/admin/ping"))?;
+        let portal_select_url = solr_base.join(&format!("solr/{PORTAL_COLLECTION}/select"))?;
 
         Ok(Arc::new(Self {
             http: Client::new(),
             select_url,
             hybrid_url,
             health_url,
+            portal_select_url,
         }))
     }
 
@@ -303,6 +327,42 @@ impl SolrClient {
         .await
     }
 
+    /// Runs a query against the lexical `portal` collection.
+    ///
+    /// Used by the CVE and errata security tools, which need whole documents
+    /// and structured filters rather than embedded chunks. Each of the query's
+    /// filters is sent as its own `fq` entry, so Solr ANDs them and a malformed
+    /// client clause cannot escape the mandatory `documentKind` restriction.
+    ///
+    /// Returns `Err` if the HTTP request fails, the server responds with a
+    /// non-2xx status code, or the response body cannot be deserialized.
+    pub async fn portal_query(&self, query: &PortalQuery) -> Result<PortalResponse> {
+        let payload = SolrPayload {
+            params: SolrParams::portal(query),
+        };
+
+        let url = append_wt_json(self.portal_select_url.clone());
+
+        again::retry(|| {
+            let payload = &payload;
+            let url = url.clone();
+            async move {
+                self.http
+                    .post(url)
+                    .json(payload)
+                    .send()
+                    .await
+                    .map_err(anyhow::Error::from)?
+                    .error_for_status()
+                    .map_err(anyhow::Error::from)?
+                    .json::<PortalResponse>()
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+        })
+        .await
+    }
+
     /// Fetches a parent document by ID from Solr.
     ///
     /// Uses a wildcard suffix on `doc_id` so callers can pass either the
@@ -365,26 +425,32 @@ fn format_vector(vector: &[f32]) -> String {
 /// JSON payload sent to Solr endpoints.
 #[derive(Serialize)]
 struct SolrPayload {
-    /// Query parameters nested inside the payload.
+    /// The Solr query parameters.
     params: SolrParams,
 }
 
 /// Query parameters nested inside [`SolrPayload`].
 #[derive(Serialize)]
 struct SolrParams {
-    /// The query string.
+    /// The query string (`q`).
     q: String,
-    /// The number of rows to return, as a string (Solr JSON API format).
+    /// Maximum number of rows to return (`rows`).
     rows: String,
-    /// Comma-separated list of fields to return.
+    /// Comma-separated list of fields to return (`fl`).
     fl: String,
-    /// Additional filter queries (AND-combined).
+    /// Filter queries (`fq`), omitted from the payload when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     fq: Vec<String>,
-    /// Re-ranking query (lexical) for hybrid requests.
+    /// Starting offset for pagination (`start`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<String>,
+    /// Sort order (`sort`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sort: Option<String>,
+    /// Rerank directive (`rq`), used to enable the hybrid rerank query.
     #[serde(skip_serializing_if = "Option::is_none")]
     rq: Option<String>,
-    /// Re-ranking query (vector) for hybrid requests.
+    /// Rerank sub-query (`rqq`), the vector query matched by the rerank directive.
     #[serde(skip_serializing_if = "Option::is_none")]
     rqq: Option<String>,
 }
@@ -401,6 +467,8 @@ impl SolrParams {
             rows: rows.to_string(),
             fl: FIELD_LIST.to_owned(),
             fq,
+            start: None,
+            sort: None,
             rq: None,
             rqq: None,
         }
@@ -416,6 +484,8 @@ impl SolrParams {
             rows: rows.to_string(),
             fl: HYBRID_FIELD_LIST.to_owned(),
             fq,
+            start: None,
+            sort: None,
             rq: Some(
                 "{!rerank reRankQuery=$rqq reRankDocs=10000 reRankWeight=2 reRankOperator=multiply}"
                     .to_owned(),
@@ -435,6 +505,27 @@ impl SolrParams {
             rows: "1".to_owned(),
             fl: FIELD_LIST.to_owned(),
             fq: vec![filter_fq.to_owned()],
+            start: None,
+            sort: None,
+            rq: None,
+            rqq: None,
+        }
+    }
+
+    /// Constructs parameters for a query against the lexical `portal`
+    /// collection.
+    ///
+    /// `start` and `sort` are only emitted when they differ from Solr's
+    /// defaults, keeping the request identical to the pre-existing shape for
+    /// simple lookups.
+    fn portal(query: &PortalQuery) -> Self {
+        Self {
+            q: query.query.clone(),
+            rows: query.rows.to_string(),
+            fl: query.fields.to_owned(),
+            fq: query.filters.clone(),
+            start: (query.start > 0).then(|| query.start.to_string()),
+            sort: query.sort.clone(),
             rq: None,
             rqq: None,
         }
@@ -448,7 +539,7 @@ impl SolrParams {
 /// preventing a value from breaking out of its `fq` clause. Within a quoted
 /// phrase only the backslash and the double quote are special, so those two
 /// characters are backslash-escaped.
-fn quote_solr_value(s: &str) -> String {
+pub(crate) fn quote_solr_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -545,19 +636,19 @@ where
 /// may omit any field depending on the document and collection schema.
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct SolrDoc {
-    /// Solr document ID.
+    /// RHOKP document identifier.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_id: Option<String>,
-    /// Unique document identifier (e.g. CVE-2024-1234).
+    /// Solr document identifier.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// Content type of the document (e.g. "cve", "errata", "solution").
+    /// Content type of the document (e.g. documentation, errata, CVE).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
-    /// Document title.
+    /// Title of the document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Product(s) the document applies to.
+    /// Products the document applies to.
     #[serde(
         default,
         deserialize_with = "deserialize_string_or_vec",
@@ -567,25 +658,25 @@ pub struct SolrDoc {
     /// Product version the document applies to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub product_version: Option<String>,
-    /// Document category.
+    /// Category the document belongs to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
-    /// RAG chunk text of the document.
+    /// Matching chunk of text from the document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk: Option<String>,
     /// Relevance score assigned by Solr.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
-    /// URL of the online source of the document.
+    /// URL of the document on the online Red Hat portal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online_source_url: Option<String>,
-    /// Path of the document within the RHOKP site.
+    /// Source path of the document within the knowledge base.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
-    /// Section headings the chunk belongs to.
+    /// Headings identifying the chunk's location within the document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub headings: Option<String>,
-    /// Original (pre-RQ) relevance score.
+    /// Pre-rerank relevance score, from Solr's `originalScore()` pseudo-field.
     #[serde(rename = "originalScore()", skip_serializing_if = "Option::is_none")]
     pub original_score: Option<f64>,
 }
@@ -773,22 +864,27 @@ mod tests {
 
     #[test]
     fn tool_maps_to_expected_index_and_filter() {
+        // The hybrid search is the only tool that targets the RAG index.
         assert!(matches!(
             SolrFilter::from(Tool::Search),
             SolrFilter::PortalRag(None)
         ));
-        assert!(matches!(
-            SolrFilter::from(Tool::CveSearchPortal),
-            SolrFilter::Portal(Some(PortalFilter::DocumentKind("Cve")))
-        ));
-        assert!(matches!(
-            SolrFilter::from(Tool::CveSearchRag),
-            SolrFilter::PortalRag(Some(PortalRagFilter::ContentType("Cve_chunk")))
-        ));
-        assert!(matches!(
-            SolrFilter::from(Tool::CveGetRag),
-            SolrFilter::PortalRag(Some(PortalRagFilter::ContentType("Cve_parent")))
-        ));
+        // Every security tool targets the lexical Portal index and builds its
+        // own per-call filter through PortalQuery, so this mapping adds no fq.
+        for tool in [
+            Tool::SearchCves,
+            Tool::GetCveById,
+            Tool::ListCveAffectedProducts,
+            Tool::SearchAdvisories,
+            Tool::GetErrataById,
+            Tool::ListAdvisoriesByCve,
+            Tool::ListAdvisoryPackages,
+        ] {
+            assert!(
+                matches!(SolrFilter::from(tool), SolrFilter::Portal(None)),
+                "{tool:?} should map to the lexical Portal index with no extra fq"
+            );
+        }
     }
 
     fn parse_doc(product_json: &str) -> SolrDoc {

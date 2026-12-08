@@ -32,22 +32,64 @@ use mel_libs::crypt::{create_kek, dec, iv, AESParam};
 use mel_libs::error::MelError;
 use mel_libs::infer::init_inference;
 use mel_libs::token_map::{InvalidTokenMap, TokenMap};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, io};
 use std::{fs, process};
 
-/// The location of the solr index in encrypted builds.
-const ENCRYPTED_SOLR_INDEX_PATH: &str = "/opt/solr/server/solr/portal/data.tar.gz.enc";
-/// The location of the solr index after decryption, or in plaintext builds.
-const DECRYPTED_SOLR_INDEX_PATH: &str = "/opt/solr/server/solr/portal/data.tar.gz";
-/// The path to the solr index directory.
-const SOLR_PORTAL_PATH: &str = "/opt/solr/server/solr/portal";
+/// The location of the encrypted solr index — the subscription-only `portal-protected` collection
+/// (the public `portal` collection ships unencrypted).
+const ENCRYPTED_SOLR_INDEX_PATH: &str = "/opt/solr/server/solr/portal-protected/data.tar.gz.enc";
+/// The location of the solr index after decryption.
+const DECRYPTED_SOLR_INDEX_PATH: &str = "/opt/solr/server/solr/portal-protected/data.tar.gz";
+/// The path to the protected solr collection directory.
+const SOLR_PROTECTED_PATH: &str = "/opt/solr/server/solr/portal-protected";
+/// Comma-separated shard list pointing Solr's distributed `/select` handler at both the public
+/// `portal` collection and the subscription-only `portal-protected` collection, so that search
+/// federates across public and protected content transparently.  Exported to the environment for
+/// `run-solr`, which forwards it as the `mimir.search.shards` JVM system property.
+///
+/// Must use the literal IPv4 address, not `localhost`: `run-solr` allow-lists shard hosts via
+/// `-Dsolr.security.allow.urls=127.0.0.1:8983`, and Solr matches the allow-list against the literal
+/// host:port of each shard URL — a `localhost` spelling is rejected with an error before any
+/// sub-request is sent.  (`localhost` may also resolve to ::1 first, while Solr binds IPv4 only.)
+/// Keep this spelling in sync with run-solr's allow-list.
+const MIMIR_SEARCH_SHARDS: &str = "127.0.0.1:8983/solr/portal,127.0.0.1:8983/solr/portal-protected";
 /// The path inside the final image to the tokens tsv file.  This file is created by MOE and copied
 /// into the image in Containerfile.main.
 const TOKENS_TSV_PATH: &str = "/opt/tokens";
+
+/// The `host:port` Solr listens on inside the container.
+const SOLR_ADDR: &str = "127.0.0.1:8983";
+/// The maximum time to wait for all queried Solr cores to answer their ping handler before
+/// starting httpd anyway.  Bounded so a Solr failure can't hang the container forever.
+const SOLR_READINESS_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long to wait between Solr readiness poll attempts.
+const SOLR_READINESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Per-probe socket timeout for a single Solr readiness request.
+const SOLR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The `host:port` Apache httpd serves RHOKP on inside the container.  This is the port operators
+/// connect to from outside the container (it is mapped through unchanged), and the one reported in
+/// MEL's final startup message.
+const HTTPD_ADDR: &str = "127.0.0.1:8080";
+/// The maximum time to wait for httpd to accept connections before giving up on the final startup
+/// message.  Bounded so an httpd failure can't hold MEL back forever.
+const HTTPD_READINESS_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait between httpd readiness poll attempts.
+const HTTPD_READINESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Per-probe connect timeout for a single httpd readiness check.
+const HTTPD_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The maximum time to wait for the MCP server to finish starting up before printing the final
+/// startup message without it.  Generous on purpose: the MCP server itself first waits up to two
+/// minutes for Solr and then loads the embedding model before it reports ready.
+#[cfg(feature = "mcp")]
+const MCP_READY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// The string form of the ACCESS_KEY passed in when launching Mimir.
 static ACCESS_KEY: OnceLock<Option<String>> = OnceLock::new();
@@ -83,19 +125,59 @@ fn main() {
         Err(err) => handle_error(err),
     }
 
+    // The portal-protected collection is searchable when it has a usable index: either a DEK was
+    // produced (encrypted build + valid ACCESS_KEY, so it was just decrypted) or the build is
+    // plaintext (it ships unencrypted and is always present).  When available, enable distributed
+    // search across both collections.
+    let protected_available = dek.is_some() || !is_encrypted();
+
+    // If the image is encrypted but no ACCESS_KEY was provided, RHOKP launches in a limited state
+    // (Solutions and Articles are unavailable).  Capture that here, before `dek` is consumed
+    // below, so a missing-key notice can be printed alongside the startup message once httpd is
+    // listening.
+    let mak_missing = is_encrypted() && dek.is_none();
+
     // launch solr (in the background)
-    start_solr();
+    start_solr(protected_available);
+
+    // Wait for Solr's cores to finish loading before starting httpd.  Solr's HTTP listener comes
+    // up well before its cores register, so without this gate the first user search races core
+    // startup and Apache proxies back Solr's "SolrCore is loading" HTTP 503.
+    wait_for_solr_ready(protected_available);
 
     // launch MCP server.
     #[cfg(feature = "mcp")]
-    let mcp_shutdown_handle = mcp::start();
+    let mcp_handle = mcp::start();
 
-    // launch httpd, with optional dek - blocks until httpd exits
-    let httpd_result = start_httpd(dek);
+    // Solr's cores are up (awaited above); wait for the MCP server and httpd to finish starting,
+    // then tell the operator RHOKP is ready.  Both waits are bounded so a service that never
+    // comes up produces a warning instead of a hang.
+    #[cfg(feature = "mcp")]
+    if let Err(reason) = mcp_handle.wait_ready(MCP_READY_TIMEOUT) {
+        eprintln!(
+            "Warning: the MCP server did not finish starting up ({reason}); the /mcp endpoint may be unavailable."
+        );
+    }
+
+    // Now that Solr and MCP are ready; launch httpd, with optional dek.
+    let mut httpd = match spawn_httpd(dek) {
+        Ok(child) => child,
+        Err(err) => handle_error(err),
+    };
+
+    if wait_for_httpd_ready(&mut httpd) {
+        if mak_missing {
+            missing_mak_notice();
+        }
+        eprintln!("RHOKP is listening on port 8080");
+    }
+
+    // block until httpd exits
+    let httpd_result = httpd.wait().map_err(|_e| MelError::HttpdProcessFailed);
 
     // httpd has exited - cancel the MCP server
     #[cfg(feature = "mcp")]
-    mcp_shutdown_handle.cancel();
+    mcp_handle.cancel();
     match httpd_result {
         Ok(_) => {}
         Err(err) => handle_error(err),
@@ -188,23 +270,27 @@ fn decrypt_edek() -> Result<Dek, MelError> {
 
     debug_println!("MEL: Your DEK is {}", dek.as_hex());
 
-    // Decrypt solr data if the encrypted file exists
+    // The portal collection ships UNENCRYPTED (public content: CVEs, errata, docs) so it is
+    // searchable without an ACCESS_KEY.  Only the protected (subscription-only) collection is
+    // encrypted — it holds Red Hat Knowledge Base content (Solutions & Articles) and is decrypted
+    // here with the DEK derived from the ACCESS_KEY.  Distributed search across both collections is
+    // enabled later in start_solr, gated on whether a DEK was produced.
     if Path::new(ENCRYPTED_SOLR_INDEX_PATH).exists() {
-        debug_println!("decrypting solr data");
+        debug_println!("decrypting protected solr data");
 
         decrypt_solr(dek.as_hex(), iv().as_hex())
             .map_err(|_| MelError::SolrIndexDecryptionFailed)?;
 
-        debug_println!("solr index decrypted");
+        debug_println!("protected solr index decrypted");
 
-        debug_println!("unpacking solr index tar file");
+        debug_println!("unpacking protected solr index tar file");
 
         unpack_solr_tar_gz().map_err(|_e| MelError::SolrUnpackFailed)?;
 
-        debug_println!("solr index unpacked");
+        debug_println!("protected solr index unpacked");
 
         clean_up();
-    } else if Path::new(SOLR_PORTAL_PATH).exists() {
+    } else if Path::new(SOLR_PROTECTED_PATH).exists() {
         debug_println!("using previously unpacked solr index");
     } else {
         return Err(MelError::SolrIndexNotFound);
@@ -213,7 +299,7 @@ fn decrypt_edek() -> Result<Dek, MelError> {
     Ok(Dek(dek.as_hex().to_string()))
 }
 
-/// Attempt to decrypt the solr index.
+/// Attempt to decrypt the protected solr index.
 fn decrypt_solr(dek: &str, iv: &str) -> io::Result<()> {
     let status = Command::new("openssl")
         .args([
@@ -241,11 +327,11 @@ fn decrypt_solr(dek: &str, iv: &str) -> io::Result<()> {
     }
 }
 
-/// Extract the decrypted solr tarball.
+/// Extract the decrypted protected solr tarball into the protected collection directory.
 fn unpack_solr_tar_gz() -> io::Result<()> {
     let status = Command::new("tar")
         .args(["-xzv", "-f", DECRYPTED_SOLR_INDEX_PATH])
-        .current_dir(SOLR_PORTAL_PATH)
+        .current_dir(SOLR_PROTECTED_PATH)
         .status()?;
 
     if status.success() {
@@ -258,7 +344,7 @@ fn unpack_solr_tar_gz() -> io::Result<()> {
     }
 }
 
-/// clean up the solr encrypted index and the decrypted tarball
+/// clean up the protected solr encrypted index and decrypted tarball.
 fn clean_up() {
     let files_to_remove = [ENCRYPTED_SOLR_INDEX_PATH, DECRYPTED_SOLR_INDEX_PATH];
 
@@ -269,8 +355,9 @@ fn clean_up() {
     }
 }
 
-/// Start Apache httpd.  Returns Err if the process spawning fails for any reason.
-fn start_httpd(enc_input: Option<Dek>) -> Result<std::process::ExitStatus, MelError> {
+/// Spawn Apache httpd.  Returns the spawned child process, which the caller must later `wait()`
+/// on (blocking until httpd exits).  Returns Err if the process spawning fails for any reason.
+fn spawn_httpd(enc_input: Option<Dek>) -> Result<Child, MelError> {
     // Start HTTPD in the foreground
     let mut httpd_cmd = Command::new("run-httpd");
 
@@ -288,45 +375,38 @@ fn start_httpd(enc_input: Option<Dek>) -> Result<std::process::ExitStatus, MelEr
             .env("MIMIR_DEK", dek.0)
             .env("MIMIR_IV", iv().as_hex());
     } else if is_encrypted() && mak_missing {
+        // The missing-ACCESS_KEY notice is printed in main, right before the "RHOKP is listening"
+        // startup message.
         httpd_cmd.env("MIMIR_MISSING_ACCESS_KEY", "true");
-        missing_mak_slow_warn();
     }
 
     httpd_cmd
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|_e| MelError::HttpdProcessFailed)?
-        .wait()
         .map_err(|_e| MelError::HttpdProcessFailed)
 }
 
-/// Print a missing MAK warning with remediation instructions, and a slow countdown before
-/// continuing.
-fn missing_mak_slow_warn() {
-    eprintln!("Warning: Missing ACCESS_KEY; Please retrieve an ACCESS_KEY from https://access.redhat.com/offline/access and provide it in the ACCESS_KEY environment variable to enable Search, Solutions, and Articles.");
-    eprint!("Launching Red Hat Offline Knowledge Portal (without ACCESS_KEY) in ");
-
-    /// Number of seconds to delay launching Mimir if the image is encrypted and no ACCESS_KEY
-    /// was provided.  The delay gives the sysadmin time to read the message and serves as an
-    /// additional incentive to register an ACCESS_KEY.
-    const MISSING_MAK_LAUNCH_DELAY_SECS: u8 = 10;
-    for n in (1..=MISSING_MAK_LAUNCH_DELAY_SECS).rev() {
-        eprint!("{n}... ");
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    eprintln!("launch.");
+/// Print a missing MAK warning with remediation instructions.
+fn missing_mak_notice() {
+    eprintln!("Warning: Missing ACCESS_KEY; Please retrieve an ACCESS_KEY from https://access.redhat.com/offline/access and provide it in the ACCESS_KEY environment variable to enable Solutions and Articles (Red Hat Knowledge Base content). Access to other content types, such as CVEs, errata, product documentation, and search remain available without an access key.");
 }
 
 /// Launch solr in the background.  Errors will not be returned but will be printed to stderr.
-fn start_solr() {
+///
+/// When `protected_available` is true, the encrypted `portal-protected` collection has been
+/// decrypted and unpacked, so Solr is told to search across both collections via the
+/// `MIMIR_SEARCH_SHARDS` env var (forwarded by `run-solr` as `-Dmimir.search.shards`).  When
+/// false, only the unencrypted `portal` collection is searched.
+fn start_solr(protected_available: bool) {
     // Start solr in the background
-    std::thread::spawn(|| {
-        match Command::new("run-solr")
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
+    std::thread::spawn(move || {
+        let mut cmd = Command::new("run-solr");
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        if protected_available {
+            cmd.env("MIMIR_SEARCH_SHARDS", MIMIR_SEARCH_SHARDS);
+        }
+        match cmd.spawn() {
             Ok(mut child) => {
                 if let Err(_e) = child.wait() {
                     eprintln!("{}", MelError::SolrProcessFailed);
@@ -337,6 +417,124 @@ fn start_solr() {
             }
         }
     });
+}
+
+/// Block until every Solr core that will be queried answers its ping handler, or until
+/// [`SOLR_READINESS_TIMEOUT`] elapses.
+///
+/// Solr's HTTP listener (started by `run-solr`) accepts connections well before its cores finish
+/// loading, and the encrypted `portal-protected` collection must additionally be decrypted and
+/// unpacked first.  Because the `portal` `/select` handler distributes across both cores, a search
+/// that arrives during that window receives an HTTP 503 ("SolrCore is loading") that Apache proxies
+/// straight through to the browser -- the first-search error seen in the access log.  Gating httpd
+/// startup on core readiness closes that race.
+///
+/// If the timeout elapses we return anyway and let httpd start: a degraded launch that self-heals
+/// on retry is preferable to never serving the site, matching MEL's limited-launch philosophy for
+/// other failure modes.
+fn wait_for_solr_ready(protected_available: bool) {
+    let mut cores: Vec<&str> = vec!["portal"];
+    if protected_available {
+        cores.push("portal-protected");
+    }
+
+    debug_println!("MEL: waiting for Solr cores to become ready: {cores:?}");
+
+    let deadline = Instant::now() + SOLR_READINESS_TIMEOUT;
+    while !cores.iter().all(|core| solr_core_ready(core)) {
+        if Instant::now() >= deadline {
+            eprintln!(
+                "Warning: Solr cores were not all ready after {}s; starting httpd anyway. The first search may need a retry.",
+                SOLR_READINESS_TIMEOUT.as_secs()
+            );
+            return;
+        }
+        std::thread::sleep(SOLR_READINESS_POLL_INTERVAL);
+    }
+
+    debug_println!("MEL: all Solr cores are ready");
+}
+
+/// Probe a single Solr core's ping handler over a raw TCP HTTP/1.0 request.
+///
+/// Returns `true` only when the core answers HTTP 200, which for the ping handler means the core is
+/// loaded and its searcher is registered.  A connection error, timeout, or non-200 status (e.g. the
+/// 503 returned while the core is still loading) yields `false`.  Implemented with `std::net` so MEL
+/// takes on no HTTP-client dependency and relies on no external binary (curl/wget may be absent from
+/// the image).  The ping handler runs its query through the core's default handler (`/select`),
+/// which would distribute it across shards whenever `mimir.search.shards` is set (ACCESS_KEY
+/// present); the empty `shards=` param in the request below suppresses that, so this probe reports
+/// the readiness of exactly this one core.
+fn solr_core_ready(core: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect(SOLR_ADDR) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(SOLR_PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOLR_PROBE_TIMEOUT));
+
+    let request = format!(
+        "GET /solr/{core}/admin/ping?wt=json&shards= HTTP/1.0\r\nHost: {SOLR_ADDR}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+
+    // We only need the status line; read what the server sends and inspect the first line.
+    let mut response = Vec::new();
+    if stream.read_to_end(&mut response).is_err() {
+        return false;
+    }
+
+    // The status line looks like "HTTP/1.1 200 OK"; a ready core returns 200, a loading or
+    // unavailable core returns 503.
+    String::from_utf8_lossy(&response)
+        .lines()
+        .next()
+        .is_some_and(|status_line| status_line.contains(" 200 "))
+}
+
+/// Block until httpd accepts connections on [`HTTPD_ADDR`], httpd exits, or
+/// [`HTTPD_READINESS_TIMEOUT`] elapses.
+///
+/// Returns `true` once httpd is accepting connections (RHOKP is being served).  Returns `false`
+/// when httpd exited before listening (its own stderr output explains why) or when the timeout
+/// was reached (a warning is printed); the final startup message is skipped in both cases.  httpd
+/// itself keeps starting either way — the wait only gates the message, so a slow httpd can't hang
+/// MEL.
+fn wait_for_httpd_ready(httpd: &mut Child) -> bool {
+    let deadline = Instant::now() + HTTPD_READINESS_TIMEOUT;
+    loop {
+        if httpd_listening() {
+            return true;
+        }
+        match httpd.try_wait() {
+            // httpd exited before accepting connections - nothing left to wait for
+            Ok(Some(_)) => return false,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "Warning: httpd was not accepting connections on {} within {}s; it may still be starting up.",
+                HTTPD_ADDR,
+                HTTPD_READINESS_TIMEOUT.as_secs()
+            );
+            return false;
+        }
+        std::thread::sleep(HTTPD_READINESS_POLL_INTERVAL);
+    }
+}
+
+/// Probe whether httpd is accepting connections on [`HTTPD_ADDR`].
+///
+/// A completed TCP connection means the socket is listening; no HTTP request is sent (the probe
+/// connection is closed again immediately, so it never reaches httpd's logs).  Implemented with
+/// `std::net` like [`solr_core_ready`] so MEL relies on no external binary.
+fn httpd_listening() -> bool {
+    let Ok(addr) = HTTPD_ADDR.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    TcpStream::connect_timeout(&addr, HTTPD_PROBE_TIMEOUT).is_ok()
 }
 
 /// credits ascii art

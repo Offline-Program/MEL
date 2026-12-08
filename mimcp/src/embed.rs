@@ -15,7 +15,7 @@ const MODEL_FILE: &str = "model.onnx";
 /// File name of the tokenizer configuration within the model directory.
 const TOKENIZER_FILE: &str = "tokenizer.json";
 
-/// An inference-ready tract model.
+/// Runnable ONNX inference model used by [`Embedder`].
 type Model = RunnableModel<TypedFact, Box<dyn TypedOp>>;
 
 /// Generates vector embeddings from text using an ONNX model.
@@ -23,9 +23,9 @@ type Model = RunnableModel<TypedFact, Box<dyn TypedOp>>;
 /// Uses CLS pooling with L2 normalization, matching the behavior of
 /// `ibm-granite/granite-embedding-30m-english` and its successors.
 pub struct Embedder {
-    /// The inference-ready ONNX embedding model.
+    /// The loaded, optimized ONNX inference model.
     model: Arc<Model>,
-    /// The tokenizer paired with the embedding model.
+    /// Tokenizer used to convert input text into model token IDs.
     tokenizer: Tokenizer,
 }
 
