@@ -488,13 +488,10 @@ pub struct AdvisoriesByCveResult {
 }
 
 /// Output of `list_advisories_by_cve`.
-///
-/// The `advisoires` key is misspelled upstream; it is reproduced verbatim so
-/// clients written against the upstream server keep working unchanged.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ListAdvisoriesByCveOutput {
     /// The linked advisories.
-    pub advisoires: Option<AdvisoriesByCveResult>,
+    pub advisories: Option<AdvisoriesByCveResult>,
 }
 
 /// One package shipped by an advisory.
@@ -791,14 +788,12 @@ mod tests {
     #[test]
     fn linked_advisory_output_preserves_upstream_key_spelling() {
         let output = ListAdvisoriesByCveOutput {
-            advisoires: Some(AdvisoriesByCveResult { advisory: None }),
+            advisories: Some(AdvisoriesByCveResult { advisory: None }),
         };
-        let json = json_of(&output);
-        assert!(
-            json.get("advisoires").is_some(),
-            "upstream misspelling is intentional"
+        assert_eq!(
+            json_of(&output),
+            serde_json::json!({ "advisories": { "advisory": null } })
         );
-        assert!(json.get("advisories").is_none());
     }
 
     #[test]

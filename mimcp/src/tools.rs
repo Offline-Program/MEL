@@ -766,7 +766,7 @@ impl MimcpServer {
         let body = self.portal(Tool::ListAdvisoriesByCve, query).await?;
 
         Ok(Json(ListAdvisoriesByCveOutput {
-            advisoires: Some(AdvisoriesByCveResult {
+            advisories: Some(AdvisoriesByCveResult {
                 advisory: Some(body.docs.into_iter().map(LinkedAdvisory::from).collect()),
             }),
         }))
